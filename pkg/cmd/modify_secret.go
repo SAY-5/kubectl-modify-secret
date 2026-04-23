@@ -12,6 +12,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v2"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/client-go/kubernetes"
 
@@ -127,7 +128,12 @@ func (o *ModifySecretOptions) Run() error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tempfile.Name())
+	keepTempfile := false
+	defer func() {
+		if !keepTempfile {
+			_ = os.Remove(tempfile.Name())
+		}
+	}()
 
 	yamlData, err := yamlOrEmpty(data)
 	if err != nil {
@@ -172,6 +178,17 @@ func (o *ModifySecretOptions) Run() error {
 	secret.Data = updateByteData
 
 	_, err = secrets.Update(context.TODO(), o.kubeclient, secret)
+	if apierrors.IsConflict(err) {
+		// The editor was open long enough for another actor (controller,
+		// operator, parallel edit) to mutate the Secret. Don't discard
+		// the user's edits -- keep the tempfile so they can re-apply
+		// manually, and tell them which file it is.
+		// See https://github.com/jeffersonlmartins/kubectl-modify-secret/issues/3.
+		keepTempfile = true
+		logrus.Errorf("secret %q was modified in the cluster while the editor was open; your edits were not applied", o.secretName)
+		logrus.Errorf("the edited YAML has been kept at %s -- re-run `kubectl modify-secret -n %s %s` and paste it in, or wrap it into a full Secret manifest and `kubectl apply -f` it", tempfile.Name(), o.namespace, o.secretName)
+		return fmt.Errorf("secret %q: update conflict, edits preserved at %s: %w", o.secretName, tempfile.Name(), err)
+	}
 	if err != nil {
 		return err
 	}
